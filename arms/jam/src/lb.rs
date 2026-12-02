@@ -5,6 +5,8 @@
 //! test, so an upstream change fails loudly instead of silently producing a
 //! thin document.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,59 @@ pub async fn radio(http: &Http, token: &str, prompt: &str, mode: &str) -> Result
     Ok(envelope.payload.jspf.playlist.into_entries())
 }
 
+/// Read the artists a user listens to most.
+///
+/// Publicly readable, so no token is sent. `None` means ListenBrainz knows the
+/// user but holds no listens for them, which is a different thing from an
+/// unknown user: the first can be fixed by scrobbling, the second by naming the
+/// right account.
+pub async fn top_artists(
+    http: &Http,
+    user: &str,
+    count: usize,
+    range: &str,
+) -> Result<Option<Vec<String>>> {
+    let url = http.cfg.lb(&format!(
+        "/1/stats/user/{user}/artists?count={count}&range={range}"
+    ));
+    let response = http.send(|| http.client.get(&url)).await?;
+    let status = response.status();
+    if status.as_u16() == 404 {
+        bail!("ListenBrainz does not know a user called `{user}`");
+    }
+    let body = read_body(response, "the artist statistics endpoint").await?;
+    if status.as_u16() == 204 {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        bail!(
+            "the ListenBrainz artist statistics endpoint answered {status}: {}",
+            snippet(&body)
+        );
+    }
+    let envelope: ArtistsEnvelope = serde_json::from_str(&body).with_context(|| {
+        format!(
+            "the artist statistics response was not the expected shape: {}",
+            snippet(&body)
+        )
+    })?;
+    let mut names: Vec<String> = Vec::with_capacity(envelope.payload.artists.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for artist in envelope.payload.artists {
+        let Some(name) = artist.artist_name else {
+            continue;
+        };
+        // Pinned against the live response: a name can repeat across MBIDs
+        // (one artist listened to under two credits), and a seed list is a list
+        // of names, so the repeat would resolve to the same artist twice.
+        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(Some(names))
+}
+
 /// Read a user's listens back from ListenBrainz.
 ///
 /// Publicly readable, so no token is sent, and each listen keeps the identity
@@ -361,7 +416,8 @@ fn snippet(body: &str) -> String {
 }
 
 /// Percent-encode the characters that matter in a query value.
-fn urlencode(value: &str) -> String {
+#[must_use]
+pub fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -372,6 +428,23 @@ fn urlencode(value: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Deserialize)]
+struct ArtistsEnvelope {
+    payload: ArtistsPayload,
+}
+
+#[derive(Deserialize)]
+struct ArtistsPayload {
+    #[serde(default)]
+    artists: Vec<ArtistStatistic>,
+}
+
+#[derive(Deserialize)]
+struct ArtistStatistic {
+    #[serde(default)]
+    artist_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -402,8 +475,37 @@ struct RecsItem {
     recording_mbid: String,
     #[serde(default)]
     score: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_timestamp")]
     latest_listened_at: Option<i64>,
+}
+
+/// A timestamp that arrives as a Unix second or as an ISO-8601 instant.
+///
+/// The recommendation endpoint used to send `latest_listened_at` as an integer
+/// and now sends `"2026-10-20T21:14:29.000Z"`; both shapes name the same
+/// moment, so both are accepted rather than picking one and failing on the
+/// other. A string that is not a timestamp is an error, not a silent `None` —
+/// a shape change should be loud.
+fn optional_timestamp<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Seconds(i64),
+        Text(String),
+    }
+
+    let Some(value) = Option::<Either>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match value {
+        Either::Seconds(seconds) => Ok(Some(seconds)),
+        Either::Text(text) => chrono::DateTime::parse_from_rfc3339(&text)
+            .map(|instant| Some(instant.timestamp()))
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Deserialize)]
@@ -486,6 +588,17 @@ struct JspfTrack {
     duration: Option<Value>,
     #[serde(default)]
     identifier: Option<Identifiers>,
+    /// ListenBrainz puts the recording's ISRC here under `recording_mbid`
+    /// queries, when it knows one.
+    #[serde(default)]
+    additional_info: Option<JspfInfo>,
+}
+
+/// The `additional_info` a JSPF track may carry.
+#[derive(Deserialize)]
+struct JspfInfo {
+    #[serde(default)]
+    isrc: Option<String>,
 }
 
 impl JspfTrack {
@@ -500,6 +613,10 @@ impl JspfTrack {
             title: self.title.unwrap_or_default(),
             artist_credit: self.creator.unwrap_or_default(),
             album: self.album.filter(|album| !album.is_empty()),
+            isrc: self
+                .additional_info
+                .and_then(|info| info.isrc)
+                .filter(|isrc| !isrc.is_empty()),
             duration_ms: self.duration.as_ref().and_then(duration_ms),
             score: None,
             latest_listened_at: None,
@@ -608,6 +725,28 @@ mod tests {
     }
 
     #[test]
+    fn an_isrc_in_additional_info_becomes_the_entry_isrc() {
+        let body = r#"{
+            "playlist": {"playlist": {"track": [{
+                "title": "Bohemian Rhapsody",
+                "creator": "Queen",
+                "identifier": ["https://musicbrainz.org/recording/df3543df-dd02-4415-a92b-15ee3e3da451"],
+                "additional_info": {"isrc": "GBUM71029604"}
+            }, {
+                "title": "No ISRC",
+                "creator": "Queen",
+                "identifier": ["https://musicbrainz.org/recording/1123e365-7b81-4a1f-b876-877c4bc0ca1e"],
+                "additional_info": {"isrc": ""}
+            }]}}
+        }"#;
+        let envelope: PlayerEnvelope = serde_json::from_str(body).expect("parse");
+        let entries = envelope.playlist.playlist.into_entries();
+        assert_eq!(entries[0].isrc.as_deref(), Some("GBUM71029604"));
+        // An empty ISRC is not an ISRC.
+        assert_eq!(entries[1].isrc, None);
+    }
+
+    #[test]
     fn radio_response_shape_maps_through_the_same_mapper() {
         // Pinned against the live response: `payload.jspf` carries the same
         // `playlist` key as the player endpoint.
@@ -635,6 +774,26 @@ mod tests {
         assert_eq!(entries.len(), 1, "an entry without an MBID is dropped");
         assert_eq!(entries[0].title, "Misfire");
         assert_eq!(entries[0].duration_ms, Some(114_000));
+    }
+
+    #[test]
+    fn artist_statistics_map_to_names_in_rank_order() {
+        // Pinned against the live response: `artist_mbid` may be null, and the
+        // same name can appear twice under different credits.
+        let body = r#"{"payload":{"artists":[
+            {"artist_mbid":"1","artist_name":"Dua Lipa","listen_count":46},
+            {"artist_mbid":null,"artist_name":"Zedd","listen_count":34},
+            {"artist_mbid":"2","artist_name":"dua lipa","listen_count":12},
+            {"artist_mbid":"3","artist_name":null,"listen_count":5}
+        ]}}"#;
+        let envelope: ArtistsEnvelope = serde_json::from_str(body).expect("parse");
+        let names: Vec<String> = envelope
+            .payload
+            .artists
+            .into_iter()
+            .filter_map(|artist| artist.artist_name)
+            .collect();
+        assert_eq!(names, vec!["Dua Lipa", "Zedd", "dua lipa"]);
     }
 
     #[test]
@@ -676,6 +835,34 @@ mod tests {
         assert_eq!(envelope.payload.last_updated, Some(1_760_000_000));
         assert_eq!(envelope.payload.total_mbid_count, Some(100));
         assert_eq!(envelope.payload.mbids[1].score, None);
+    }
+
+    #[test]
+    fn a_latest_listened_at_written_as_an_instant_is_read_as_seconds() {
+        // ListenBrainz changed this field from Unix seconds to an ISO-8601
+        // instant; the same recording has to parse either way.
+        let body = r#"{
+            "payload": {
+                "count": 1,
+                "mbids": [
+                    {"recording_mbid": "a", "score": 0.5,
+                     "latest_listened_at": "2026-10-20T21:14:29.000Z"}
+                ]
+            }
+        }"#;
+        let envelope: RecsEnvelope = serde_json::from_str(body).expect("parse");
+        assert_eq!(
+            envelope.payload.mbids[0].latest_listened_at,
+            Some(1_792_530_869)
+        );
+    }
+
+    #[test]
+    fn a_latest_listened_at_that_is_neither_shape_is_an_error() {
+        let body = r#"{"payload": {"count": 1, "mbids": [
+            {"recording_mbid": "a", "latest_listened_at": "yesterday"}
+        ]}}"#;
+        assert!(serde_json::from_str::<RecsEnvelope>(body).is_err());
     }
 
     #[test]

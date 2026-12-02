@@ -7,6 +7,10 @@
 mod support;
 
 use serde_json::json;
+use support::discovery::{
+    Catalog as DiscoveryCatalog, RECOMMENDATIONS, Track as DiscoveryTrack, calls,
+};
+use support::playlists;
 use support::{Mock, Response, Store, document, jam, jam_with_env, no_requests};
 
 const RECS_ROUTE: &str = "/1/cf/recommendation/user/automason/recording";
@@ -412,7 +416,7 @@ fn help_lists_every_subcommand_and_both_sink_families() {
     // so its help stands alone.
     let discovery = jam(&store, &[], &["discover", "--help"]);
     discovery.ok();
-    for expected in ["--seed-artist", "--prompt", "--keep", "--count", "Last.fm"] {
+    for expected in ["--seed-artist", "--prompt", "--keep", "--count", "Chosic"] {
         assert!(
             discovery.stdout.contains(expected),
             "help must mention {expected}: {}",
@@ -983,7 +987,10 @@ fn the_json_sink_is_qobuz_free() {
     assert_eq!(qobuz.count(), 0);
     let value = output.json();
     assert_eq!(value["kind"], "playlist");
-    assert_eq!(value["version"], 1);
+    assert_eq!(value["version"], 2);
+    // An entry no source gave an ISRC for carries no ISRC key at all, so the
+    // added field stays additive for every consumer.
+    assert!(value["entries"][0].get("isrc").is_none());
 }
 
 #[test]
@@ -1032,4 +1039,93 @@ fn the_qobuz_sink_is_not_silently_ignored() {
     );
     output.failed();
     assert!(output.stderr.contains("qobuz"), "{}", output.stderr);
+}
+
+// ------------------------------------------------------- the whole discovery run
+
+#[test]
+fn the_happy_path_creates_a_dated_playlist_and_a_rerun_changes_nothing() {
+    // Task 8.2: one run end to end, then the same run again, over every piece
+    // this change touched — a ListenBrainz seed, a Chosic generation, the day
+    // cache, and a Qobuz delivery.
+    let catalog = DiscoveryCatalog::with(
+        &["Seed One"],
+        &[("one", "Seed One")],
+        &[
+            DiscoveryTrack::new("Seed One", "Seed One Track 1"),
+            DiscoveryTrack::new("Seed One", "Seed One Track 2"),
+        ],
+    );
+    let chosic = catalog.chosic();
+    let lb = catalog.listenbrainz();
+    let (qobuz, fake) = playlists::playlists();
+    let store = Store::with_document(Some(&document(
+        r#""jesse": {"listenbrainz": {"user": "automason", "token": "lb-jesse-token"},
+                     "qobuz": {"user_auth_token": "qz-jesse-token"}}"#,
+        None,
+    )));
+    let endpoints = [
+        ("OCTX_JAM_CHOSIC_API", chosic.base.clone()),
+        ("OCTX_JAM_LB_API", lb.base.clone()),
+        ("OCTX_JAM_QOBUZ_API", qobuz.base.clone()),
+    ];
+
+    let output = jam(&store, &endpoints, &["discover", "--output", "qobuz"]);
+    output.ok();
+
+    let names = fake.names();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = &names[0];
+    assert!(name.starts_with("Discovery "), "{name}");
+    assert_eq!(
+        fake.titles(),
+        vec![
+            "Seed One Track 1".to_string(),
+            "Seed One Track 2".to_string()
+        ],
+    );
+
+    // The summary says what the run did, and the playlist is new.
+    assert!(output.stderr.contains(name), "{}", output.stderr);
+    assert!(output.stderr.contains("created"), "{}", output.stderr);
+    assert!(output.stderr.contains("resolved 2"), "{}", output.stderr);
+
+    // The day's cache names the same day the playlist was named for.
+    let cache = std::fs::read_to_string(store.path().join("state").join("discovery-day.json"))
+        .expect("the day's generation was cached");
+    let cache: serde_json::Value = serde_json::from_str(&cache).expect("cache is JSON");
+    assert_eq!(
+        cache["listeners"]["automason"]["date"]
+            .as_str()
+            .map(|date| format!("Discovery {date}")),
+        Some(name.clone()),
+    );
+
+    // A rerun reaches the same playlist and writes nothing new.
+    let output = jam(&store, &endpoints, &["discover", "--output", "qobuz"]);
+    output.ok();
+    assert_eq!(
+        fake.names(),
+        names,
+        "the rerun must not create a second playlist"
+    );
+    assert_eq!(
+        fake.titles(),
+        vec![
+            "Seed One Track 1".to_string(),
+            "Seed One Track 2".to_string()
+        ],
+        "the rerun must not disturb the playlist",
+    );
+    assert!(
+        output.stderr.contains("added 0") && output.stderr.contains("removed 0"),
+        "{}",
+        output.stderr,
+    );
+    assert!(!output.stderr.contains("created"), "{}", output.stderr);
+    assert_eq!(
+        calls(&chosic, RECOMMENDATIONS),
+        1,
+        "the rerun must reuse the day's generation",
+    );
 }

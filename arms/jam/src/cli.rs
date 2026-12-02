@@ -47,19 +47,23 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Fetch Last.fm-seeded recommendations
+    /// Fetch Chosic-seeded recommendations
     ///
-    /// Seeds from the account's own Last.fm listening — or `--seed-artist` or
-    /// `--prompt` — fans out through the artists Last.fm calls similar, and
-    /// excludes what the account has already scrobbled and what a recent run
-    /// delivered. Needs the shared `lastfm.api_key` and the account's
-    /// `lastfm.user`; `--output qobuz` additionally needs
-    /// `qobuz.user_auth_token`. The default Qobuz playlist is `Last.fm Discovery
+    /// Seeds from the account's own ListenBrainz listening — or `--seed-artist`
+    /// or `--prompt` with a genre — and asks Chosic's playlist generator for
+    /// recommendations once, for all of the seeds together, excluding what the
+    /// account has already played and what a recent run delivered. Needs no
+    /// service credential; `--output qobuz` additionally needs
+    /// `qobuz.user_auth_token`. The default Qobuz playlist is `Discovery
     /// YYYY-MM-DD` for the run's UTC date, and older discovery playlists are
-    /// pruned to the newest ten by default. A successful delivery records what
-    /// it wrote to a per-listener memory at
-    /// `{data_dir}/octx/jam/discovery-state.json`, so later runs rotate instead
-    /// of repeating; a `--dry-run` or `--output json` run records nothing.
+    /// pruned to the newest ten by default.
+    ///
+    /// Chosic meters generations per address per day (five a day), so one
+    /// generation is cached for the listener and UTC date and every later run
+    /// that day reuses it; only the first run of a day spends one. A successful
+    /// delivery records what it wrote to a per-listener memory at
+    /// `{data_dir}/octx/jam/discovery-state.json`, so later days rotate instead
+    /// of repeating; a `--dry-run` or `--output json` run records no delivery.
     #[command(override_usage = "jam discover --output <json|qobuz> [OPTIONS]")]
     Discover {
         /// How many entries to ask for (default 25, maximum 100)
@@ -70,7 +74,7 @@ pub enum Command {
         #[arg(long, value_enum)]
         output: PlaylistSink,
 
-        /// Target playlist name or id (qobuz sink; default `Last.fm Discovery
+        /// Target playlist name or id (qobuz sink; default `Discovery
         /// YYYY-MM-DD` for the run's UTC date)
         #[arg(long)]
         playlist: Option<String>,
@@ -79,8 +83,8 @@ pub enum Command {
         #[arg(long, value_name = "ARTIST", conflicts_with = "prompt")]
         seed_artist: Option<String>,
 
-        /// Seed from this Last.fm tag instead of the account's own listening
-        #[arg(long, value_name = "TAG")]
+        /// Seed from this genre instead of the account's own listening
+        #[arg(long, value_name = "GENRE")]
         prompt: Option<String>,
 
         /// Keep every discovery playlist (default: prune to the newest ten)

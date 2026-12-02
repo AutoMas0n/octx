@@ -84,27 +84,51 @@ pub async fn run(cli: Cli, cfg: Config) -> Result<()> {
             dry_run,
         } => {
             // The memory is read before selection and written only after a
-            // playlist actually lands, so a rehearsal spends no recommendation.
-            let listener = context.discovery_listener()?;
+            // playlist actually lands, so a rehearsal records no delivery. The
+            // day cache is the opposite: a generation is spent whether or not
+            // anything is written, so a generation that succeeds is cached at
+            // once and every later run today reuses it.
+            let listener = context.discovery_listener().await?;
             let memory = state::Memory::open(cfg.state_dir.join(state::FILE));
+            let day = state::Day::open(cfg.state_dir.join(state::DAY_FILE));
             let remembered = memory.recent_keys(&listener);
-            let document = context
-                .discover_document(
-                    count,
-                    seed_artist.as_deref(),
-                    prompt.as_deref(),
-                    &remembered,
-                )
-                .await?;
-            let delivered = document.entries.clone();
+
+            let generated = match day.get(&listener, &context.date) {
+                Some(entries) => entries,
+                None => {
+                    let document = context
+                        .discover_document(
+                            &listener,
+                            count,
+                            seed_artist.as_deref(),
+                            prompt.as_deref(),
+                            &remembered,
+                        )
+                        .await?;
+                    let entries = document.entries.clone();
+                    if let Err(error) = day.put(&listener, &context.date, &entries) {
+                        eprintln!("jam: the day's generation was not cached: {error}");
+                    }
+                    entries
+                }
+            };
+
+            let document = PlaylistDocument::new(
+                Provenance {
+                    source: "discover".to_string(),
+                    user: Some(listener.clone()),
+                    ..Provenance::default()
+                },
+                generated.clone(),
+            );
             context
                 .deliver_playlist(document, output, playlist.as_deref(), dry_run, keep)
                 .await?;
-            // A recommendation is only spent when a playlist landed: a dry run,
-            // a JSON dump, or a failed sync leaves the memory untouched. A
-            // memory failure never fails a run whose playlist already delivered.
+            // A delivery is only remembered when it landed: a dry run and a
+            // JSON dump leave the memory untouched. A memory failure never
+            // fails a run whose playlist already delivered.
             if output == PlaylistSink::Qobuz && !dry_run {
-                memory.record(&listener, &delivered);
+                memory.record(&listener, &generated);
                 if let Err(error) = memory.save() {
                     eprintln!("jam: the discovery memory was not updated: {error}");
                 }
@@ -157,18 +181,19 @@ impl Ctx<'_> {
         })
     }
 
-    /// The Last.fm user a discovery run speaks as: `--user`, else the selected
-    /// account's Last.fm user. Resolved before selection so the memory can be
-    /// read under the same key the run will write.
-    fn discovery_listener(&self) -> Result<String> {
+    /// The ListenBrainz user a discovery run speaks as: `--user`, else the
+    /// selected account's ListenBrainz user. Resolved before selection so the
+    /// memory can be read under the same key the run will write.
+    async fn discovery_listener(&self) -> Result<String> {
+        if let Some(user) = self.user {
+            return Ok(user.to_string());
+        }
         let mut slot = None;
         let selected = self.selected(&mut slot)?;
-        match self.user {
-            Some(user) => Ok(user.to_string()),
-            None => Ok(selected
-                .require(selected.lastfm_user(), "lastfm.user")?
-                .to_string()),
+        if let Some(user) = selected.listenbrainz_user() {
+            return Ok(user.to_string());
         }
+        self.listenbrainz_user(selected).await
     }
 
     /// The user name a listen identity is derived from, when one is known
@@ -291,55 +316,45 @@ impl Ctx<'_> {
         }
     }
 
-    /// The read side, from Last.fm's similarity data.
+    /// The read side, from Chosic's recommendation service.
     ///
-    /// This source reads only the shared Last.fm API key and the selected
-    /// account's Last.fm user; it never asks for a ListenBrainz credential.
+    /// The seeds are the listener's own most-played artists from ListenBrainz,
+    /// or one artist or genre the caller named. This source reads no service
+    /// credential: ListenBrainz answers seeds and the listener's own listening
+    /// publicly, and Chosic's generator is reached without a key.
     async fn discover_document(
         &self,
+        user: &str,
         count: Option<usize>,
         seed_artist: Option<&str>,
         prompt: Option<&str>,
         remembered: &HashSet<String>,
     ) -> Result<PlaylistDocument> {
-        let mut slot = None;
-        let selected = self.selected(&mut slot)?;
-        let api_key = selected
-            .lastfm_api_key
-            .clone()
-            .ok_or_else(|| credentials::missing("lastfm.api_key"))?;
-        let user = match self.user {
-            Some(user) => user.to_string(),
-            None => selected
-                .require(selected.lastfm_user(), "lastfm.user")?
-                .to_string(),
-        };
-
         let seed = match (seed_artist, prompt) {
             (Some(artist), None) => discover::Seed::Artist(artist.to_string()),
-            (None, Some(tag)) => discover::Seed::Tag(tag.to_string()),
+            (None, Some(genre)) => discover::Seed::Genre(genre.to_string()),
             (None, None) => discover::Seed::Account,
             (Some(_), Some(_)) => bail!(
                 "`--seed-artist` and `--prompt` cannot both be given\n  \
-                 a run seeds from one thing: an artist, a tag, or the account"
+                 a run seeds from one thing: an artist, a genre, or the account"
             ),
         };
 
-        match discover::discover(self.http, &api_key, &user, &seed, count, remembered).await? {
-            discover::Discovered::Ready(entries) if !entries.is_empty() => {
-                Ok(PlaylistDocument::new(
-                    Provenance {
-                        source: "discover".to_string(),
-                        user: Some(user),
-                        ..Provenance::default()
-                    },
-                    entries,
-                ))
-            }
+        let entries = match discover::discover(self.http, user, &seed, count, remembered).await? {
+            discover::Discovered::Ready(entries) if !entries.is_empty() => entries,
             // Nothing to seed from, or every seed came back empty: the same
             // remedy applies, and no sink may be reached.
-            _ => bail!("{}", discover::no_listening(&user)),
-        }
+            _ => bail!("{}", discover::no_listening(user)),
+        };
+
+        Ok(PlaylistDocument::new(
+            Provenance {
+                source: "discover".to_string(),
+                user: Some(user.to_string()),
+                ..Provenance::default()
+            },
+            entries,
+        ))
     }
 
     /// The read side, from LB Radio.

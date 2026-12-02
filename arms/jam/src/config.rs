@@ -18,6 +18,10 @@ pub struct Config {
     pub lastfm_api: String,
     /// Qobuz API root.
     pub qobuz_api: String,
+    /// Chosic site root. Its tool endpoints hang off `/api/tools`, and it
+    /// states no rate guidance, so requests through it use
+    /// [`Config::other_interval`].
+    pub chosic_api: String,
     /// Minimum spacing between ListenBrainz requests: the service asks for no
     /// more than one per second.
     pub min_interval: Duration,
@@ -45,6 +49,7 @@ impl Default for Config {
             lb_player: "https://listenbrainz.org/player".to_string(),
             lastfm_api: "https://ws.audioscrobbler.com/2.0/".to_string(),
             qobuz_api: "https://www.qobuz.com/api.json/0.2".to_string(),
+            chosic_api: "https://www.chosic.com".to_string(),
             // ListenBrainz asks for at most one request per second.
             min_interval: Duration::from_secs(1),
             other_interval: Duration::from_millis(250),
@@ -87,6 +92,7 @@ impl Config {
         set("OCTX_JAM_LB_PLAYER", &mut cfg.lb_player);
         set("OCTX_JAM_LASTFM_API", &mut cfg.lastfm_api);
         set("OCTX_JAM_QOBUZ_API", &mut cfg.qobuz_api);
+        set("OCTX_JAM_CHOSIC_API", &mut cfg.chosic_api);
 
         if let Ok(ms) = std::env::var("OCTX_JAM_INTERVAL_MS")
             && let Ok(ms) = ms.parse::<u64>()
@@ -126,6 +132,12 @@ impl Config {
     pub fn lb(&self, path: &str) -> String {
         format!("{}{path}", self.lb_api)
     }
+
+    /// Join a path onto the Chosic site root.
+    #[must_use]
+    pub fn chosic(&self, path: &str) -> String {
+        format!("{}/api/tools{path}", self.chosic_api.trim_end_matches('/'))
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +150,42 @@ mod tests {
         assert!(
             dir.ends_with("octx/jam"),
             "state dir should end with `octx/jam`: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn chosic_defaults_to_the_site_root() {
+        let cfg = Config::default();
+        assert_eq!(cfg.chosic_api, "https://www.chosic.com");
+        assert_eq!(
+            cfg.chosic("/search"),
+            "https://www.chosic.com/api/tools/search"
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_chosic_root_is_not_doubled() {
+        let cfg = Config {
+            chosic_api: "https://chosic.test/".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(
+            cfg.chosic("/handshake"),
+            "https://chosic.test/api/tools/handshake"
+        );
+    }
+
+    #[test]
+    fn the_chosic_hook_overrides_the_root() {
+        // SAFETY: this is the only test that touches this variable, and it
+        // restores it before returning.
+        unsafe { std::env::set_var("OCTX_JAM_CHOSIC_API", "https://chosic.test") };
+        let cfg = Config::from_env();
+        unsafe { std::env::remove_var("OCTX_JAM_CHOSIC_API") };
+        assert_eq!(cfg.chosic_api, "https://chosic.test");
+        assert_eq!(
+            cfg.chosic("/recommendations"),
+            "https://chosic.test/api/tools/recommendations"
         );
     }
 

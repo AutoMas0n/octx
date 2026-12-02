@@ -6,6 +6,7 @@
 //! selection, the two normalized documents, the ListenBrainz and Last.fm
 //! clients, listen identity, and the sinks.
 
+pub mod chosic;
 pub mod cli;
 pub mod config;
 pub mod credentials;

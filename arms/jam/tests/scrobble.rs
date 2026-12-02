@@ -1330,3 +1330,49 @@ fn a_local_inspection_needs_no_credential_at_all() {
     output.ok();
     assert_eq!(lb.count(), 0);
 }
+
+#[test]
+fn the_lastfm_reader_still_runs_with_only_a_lastfm_credential() {
+    // Task 8.3: discovery moved off Last.fm, and reading scrobbles must not have
+    // moved with it. A document holding the shared key and one Last.fm user —
+    // no ListenBrainz account, no Qobuz token — is enough to read and print.
+    let page = recent_tracks(
+        &json!([{
+            "artist": {"#text": "Princess Goes"},
+            "name": "Imaginary Friends",
+            "album": {"#text": "THANKS FOR COMING"},
+            "date": {"uts": "1760000000"}
+        }]),
+        1,
+        1,
+    );
+    let lb = lastfm(page);
+    let store = Store::with_document(Some(&document(
+        r#""jesse": {"lastfm": {"user": "jesse1819"}}"#,
+        None,
+    )));
+
+    let output = jam(
+        &store,
+        &endpoints(&lb),
+        &["scrobble", "--source", "lastfm", "--output", "json"],
+    );
+    output.ok();
+
+    let listens = output.json()["listens"]
+        .as_array()
+        .expect("listens")
+        .clone();
+    assert_eq!(listens.len(), 1, "{listens:?}");
+    assert_eq!(listens[0]["title"], "Imaginary Friends");
+    assert_eq!(listens[0]["artist"], "Princess Goes");
+    let routes: Vec<String> = lb
+        .requests()
+        .iter()
+        .map(|request| request.route().to_string())
+        .collect();
+    assert!(
+        routes.iter().all(|route| route == LASTFM_ROUTE),
+        "reading scrobbles must reach nothing but Last.fm: {routes:?}"
+    );
+}

@@ -15,6 +15,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::document::Entry as DocumentEntry;
 use crate::http::Http;
 
 /// The Qobuz application id, extracted from the shipped web player.
@@ -143,10 +144,48 @@ impl<'a> Client<'a> {
     /// hit, and treat no hit as unresolved rather than as an error.
     pub async fn search_track(&self, artist: &str, title: &str) -> Result<Option<String>> {
         let query = format!("{title} {artist}");
+        self.search(&query).await
+    }
+
+    /// Find a track id by its ISRC alone.
+    ///
+    /// The catalogue indexes recordings by ISRC, so a search for one is the
+    /// most precise way to name a track. The hit is accepted only when the
+    /// catalogue returns that same ISRC — a search can answer with a neighbouring
+    /// recording of the same work, and a wrong id would put the wrong track in a
+    /// playlist.
+    pub async fn search_isrc(&self, isrc: &str) -> Result<Option<String>> {
         let value = self
             .get(
                 "track/search",
-                &[("query", query), ("limit", "1".to_string())],
+                &[("query", isrc.to_string()), ("limit", "1".to_string())],
+            )
+            .await?;
+        let item = value
+            .get("tracks")
+            .and_then(|tracks| tracks.get("items"))
+            .and_then(|items| items.as_array())
+            .and_then(|items| items.first());
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let matches = item
+            .get("isrc")
+            .and_then(Value::as_str)
+            .is_some_and(|found| found.eq_ignore_ascii_case(isrc));
+        Ok(if matches {
+            item.get("id").and_then(id_as_string)
+        } else {
+            None
+        })
+    }
+
+    /// One `track/search` request, returning the first hit's id.
+    async fn search(&self, query: &str) -> Result<Option<String>> {
+        let value = self
+            .get(
+                "track/search",
+                &[("query", query.to_string()), ("limit", "1".to_string())],
             )
             .await?;
         let item = value
@@ -355,6 +394,31 @@ fn encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Resolve one entry to a Qobuz track id.
+///
+/// The ISRC names the recording exactly, so it is tried first when the source
+/// supplied one; a search for it that answers with a different ISRC is treated
+/// as a miss, and the artist-and-title search is the fallback. A failed ISRC
+/// request is reported and does not fail the entry — the title search still
+/// runs — while a failed title search is returned to the caller, which counts
+/// the entry unresolved like any other miss.
+pub async fn resolve(client: &Client<'_>, entry: &DocumentEntry) -> Result<Option<String>> {
+    if let Some(isrc) = entry.isrc.as_deref().filter(|isrc| !isrc.trim().is_empty()) {
+        match client.search_isrc(isrc).await {
+            Ok(Some(id)) => return Ok(Some(id)),
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "jam: could not search Qobuz by ISRC for \"{}\" by {} — trying title ({error:#})",
+                entry.title, entry.artist_credit
+            ),
+        }
+    }
+    client
+        .search_track(&entry.artist_credit, &entry.title)
+        .await
+        .context("Qobuz search failed")
 }
 
 #[cfg(test)]

@@ -8,6 +8,9 @@
 
 #![allow(dead_code)]
 
+pub mod discovery;
+pub mod playlists;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -75,6 +78,8 @@ pub struct Response {
     pub content_type: String,
     /// Body.
     pub body: String,
+    /// Extra headers, written after the two above.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -84,6 +89,7 @@ impl Response {
             status: 200,
             content_type: "application/json".to_string(),
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -93,6 +99,7 @@ impl Response {
             status,
             content_type: "application/json".to_string(),
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -102,7 +109,15 @@ impl Response {
             status: 204,
             content_type: "text/plain".to_string(),
             body: String::new(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Add a header, such as the cookie a service hands out.
+    #[must_use]
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
 }
 
@@ -216,13 +231,17 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
 
 /// Write one response and close the connection.
 fn write_response(stream: &mut TcpStream, response: &Response) {
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
         reason(response.status),
         response.content_type,
         response.body.len()
     );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(response.body.as_bytes());
     let _ = stream.flush();

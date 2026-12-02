@@ -9,7 +9,7 @@
 use anyhow::Result;
 
 use crate::document::Entry;
-use crate::qobuz::{Client, PlaylistRef};
+use crate::qobuz::{self, Client, PlaylistRef};
 
 /// The default target for a source.
 ///
@@ -21,7 +21,7 @@ use crate::qobuz::{Client, PlaylistRef};
 pub fn default_playlist(source: &str, date: &str) -> String {
     match source {
         "radio" => "ListenBrainz Radio".to_string(),
-        "discover" => format!("Last.fm Discovery {date}"),
+        "discover" => format!("Discovery {date}"),
         _ => "ListenBrainz Discovery".to_string(),
     }
 }
@@ -34,7 +34,12 @@ pub fn default_playlist(source: &str, date: &str) -> String {
 pub const KEEP: usize = 10;
 
 /// The prefix every discovery playlist name carries.
-const DISCOVERY_PREFIX: &str = "Last.fm Discovery ";
+///
+/// Names written by the Last.fm-backed source carried a further `Last.fm `
+/// before this prefix. They are no longer candidates, so they are left in place
+/// rather than pruned: the arm cannot know which of them the listener still
+/// wants, and removing them would delete a playlist this build never wrote.
+const DISCOVERY_PREFIX: &str = "Discovery ";
 
 /// Whether a name is one the discovery source produced.
 ///
@@ -151,10 +156,7 @@ pub async fn sync(
     let mut desired = Vec::with_capacity(entries.len());
     let mut unresolved = 0usize;
     for entry in entries {
-        match client
-            .search_track(&entry.artist_credit, &entry.title)
-            .await
-        {
+        match qobuz::resolve(client, entry).await {
             Ok(Some(id)) => desired.push(id),
             Ok(None) => {
                 unresolved += 1;
@@ -319,7 +321,7 @@ mod tests {
     fn the_discovery_default_carries_the_run_date() {
         assert_eq!(
             default_playlist("discover", "2025-10-13"),
-            "Last.fm Discovery 2025-10-13"
+            "Discovery 2025-10-13"
         );
     }
 
@@ -362,7 +364,7 @@ mod tests {
     #[test]
     fn a_pruned_run_says_so_in_the_summary() {
         let summary = Summary {
-            target: "Last.fm Discovery 2025-10-13".to_string(),
+            target: "Discovery 2025-10-13".to_string(),
             playlist_id: "1234".to_string(),
             created: false,
             resolved: 20,
@@ -378,23 +380,22 @@ mod tests {
 
     #[test]
     fn only_the_discovery_names_are_candidates() {
-        for name in [
-            "Last.fm Discovery 2025-10-13",
-            "Last.fm Discovery 2024-01-01",
-        ] {
+        for name in ["Discovery 2025-10-13", "Discovery 2024-01-01"] {
             assert!(is_discovery_playlist(name), "{name}");
         }
         for name in [
             "ListenBrainz Discovery",
             "ListenBrainz Radio",
-            "Last.fm Discovery",
-            "Last.fm Discovery ",
-            "Last.fm Discovery 2025-10-13 (old)",
-            "Last.fm Discovery 2025-1-3",
-            "Last.fm Discovery 20251013",
-            "last.fm discovery 2025-10-13",
-            "Last.fm Discovery 2025-10-13x",
-            "My Last.fm Discovery 2025-10-13",
+            "Discovery",
+            "Discovery ",
+            "Discovery 2025-10-13 (old)",
+            "Discovery 2025-1-3",
+            "Discovery 20251013",
+            "discovery 2025-10-13",
+            "Discovery 2025-10-13x",
+            "My Discovery 2025-10-13",
+            // Written by the Last.fm-backed source: not this build's to prune.
+            "Last.fm Discovery 2025-10-13",
         ] {
             assert!(!is_discovery_playlist(name), "{name}");
         }

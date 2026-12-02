@@ -4,10 +4,15 @@
 //! what keeps a sink from knowing which source produced its input. Both are
 //! serialize-only: the arm produces documents, it does not read them back.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Version of the document shapes. Bumped when a consumer must know.
-pub const DOCUMENT_VERSION: u32 = 1;
+///
+/// Version 2 added an optional `isrc` to every playlist entry, so a consumer
+/// can match on a recording's ISRC before falling back to artist and title.
+/// The day cache in `state` is the one reader of a playlist document, which is
+/// why both the entry and the document derive `Deserialize`.
+pub const DOCUMENT_VERSION: u32 = 2;
 
 /// The Last.fm API terms. Attribution travels in the data because the data is
 /// what gets copied.
@@ -15,7 +20,7 @@ pub const LASTFM_TERMS_URL: &str = "https://www.last.fm/api/tos";
 
 /// Where a playlist document came from, so a consumer can tell which
 /// recommendation set it is looking at.
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Provenance {
     /// `recs` or `radio`.
     pub source: String,
@@ -42,7 +47,7 @@ pub struct Provenance {
 /// One playlist entry: what a sink needs to find the recording, plus the
 /// fields a later matching pass would want (carried now so that adding it
 /// needs no re-plumbing).
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Entry {
     /// MusicBrainz recording id, when the source supplied one. Sources that
     /// have no identifiers of their own leave this unset.
@@ -55,6 +60,11 @@ pub struct Entry {
     /// Release title, when the source supplied one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    /// International Standard Recording Code, when the source supplied one.
+    /// It names a recording worldwide, which is why a sink may prefer it over
+    /// a search on artist and title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
     /// Track length in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -67,7 +77,7 @@ pub struct Entry {
 }
 
 /// The normalized playlist document.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PlaylistDocument {
     /// Shape version.
     pub version: u32,
@@ -215,6 +225,7 @@ mod tests {
                     title: "first".to_string(),
                     artist_credit: "one".to_string(),
                     album: None,
+                    isrc: None,
                     duration_ms: Some(1000),
                     score: Some(0.5),
                     latest_listened_at: None,
@@ -224,6 +235,7 @@ mod tests {
                     title: "second".to_string(),
                     artist_credit: "two".to_string(),
                     album: Some("release".to_string()),
+                    isrc: Some("USUM71703861".to_string()),
                     duration_ms: None,
                     score: None,
                     latest_listened_at: Some(1_700_000_000),
@@ -238,6 +250,8 @@ mod tests {
         assert_eq!(value["entries"][1]["title"], "second");
         // Absent optional fields stay absent rather than becoming null.
         assert!(value["entries"][0].get("album").is_none());
+        assert!(value["entries"][0].get("isrc").is_none());
+        assert_eq!(value["entries"][1]["isrc"], "USUM71703861");
     }
 
     #[test]
@@ -252,6 +266,7 @@ mod tests {
                 title: "Bitter".to_string(),
                 artist_credit: "Fletcher".to_string(),
                 album: None,
+                isrc: None,
                 duration_ms: None,
                 score: None,
                 latest_listened_at: None,

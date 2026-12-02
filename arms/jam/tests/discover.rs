@@ -1,168 +1,48 @@
-//! The Last.fm-seeded discovery source, driven against a mock Last.fm.
+//! The Chosic-backed discovery source, driven against a mock service.
 //!
-//! These call the library's discovery function directly rather than the binary:
-//! the subcommand that reaches it does not exist until the CLI work lands, and
-//! the rules below — the caps, the interleave, the exclusion — are the source's
-//! own, so they are asserted where they live. What a run writes to a sink is a
-//! property of the orchestration and is covered with it.
+//! These call the library's discovery function directly rather than the binary,
+//! because the rules below — the seed cap, the exact-name match, the one
+//! generation, the interleave, the exclusion — are the source's own, so they are
+//! asserted where they live. What a run writes to a sink is a property of the
+//! orchestration and is covered with it.
 
 mod support;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use support::discovery::{self, Catalog, Track, calls, limits, seed_requests};
 use support::{Mock, Response};
 
 use octx_jam::config::Config;
-use octx_jam::discover::{self, Discovered, MAX_SEEDS, Seed};
+use octx_jam::discover::{self, Discovered, MAX_COUNT, MAX_SEEDS, Seed};
 use octx_jam::http::Http;
 
-const API_KEY: &str = "shared-app-key";
-const USER: &str = "jesse1819";
-const LASTFM_ROUTE: &str = "/2.0/";
+const USER: &str = "automason";
 
-/// A canned Last.fm, keyed by the method each request names.
-#[derive(Default, Clone)]
-struct Catalog {
-    /// `user.getTopArtists`, most-played first.
-    top_artists: Vec<String>,
-    /// `artist.getSimilar`, by seed artist.
-    similar: HashMap<String, Vec<String>>,
-    /// `artist.getTopTracks`, by artist, as `(artist, title)`.
-    top_tracks: HashMap<String, Vec<(String, String)>>,
-    /// `tag.getTopTracks`, by tag, as `(artist, title)`.
-    tag_tracks: HashMap<String, Vec<(String, String)>>,
-    /// `user.getrecenttracks`, as `(artist, title)`.
-    scrobbles: Vec<(String, String)>,
+/// The two fakes a run talks to, and a client pointed at both.
+struct Fakes {
+    chosic: Mock,
+    lb: Mock,
 }
 
-impl Catalog {
-    /// A catalog where each seed artist expands into the given similar artists,
-    /// each of which contributes the given tracks.
-    fn with_similar(
-        top_artists: &[&str],
-        similar: &[(&str, &[&str])],
-        tracks: &[(&str, &[(&str, &str)])],
-    ) -> Self {
+impl Fakes {
+    fn start(catalog: &Catalog) -> Self {
         Self {
-            top_artists: top_artists.iter().map(|name| name.to_string()).collect(),
-            similar: similar
-                .iter()
-                .map(|(seed, names)| {
-                    (
-                        seed.to_string(),
-                        names.iter().map(|name| name.to_string()).collect(),
-                    )
-                })
-                .collect(),
-            top_tracks: tracks
-                .iter()
-                .map(|(artist, items)| {
-                    (
-                        artist.to_string(),
-                        items
-                            .iter()
-                            .map(|(artist, title)| (artist.to_string(), title.to_string()))
-                            .collect(),
-                    )
-                })
-                .collect(),
-            ..Self::default()
+            chosic: catalog.chosic(),
+            lb: catalog.listenbrainz(),
         }
     }
 
-    /// The catalog as a mock Last.fm.
-    fn mock(self) -> Mock {
-        Mock::start(move |request| {
-            let method = request.query("method").unwrap_or_default();
-            match method.as_str() {
-                "user.getTopArtists" => Response::json(
-                    json!({ "topartists": { "artist": names(&self.top_artists) } }).to_string(),
-                ),
-                "artist.getSimilar" => {
-                    let artist = request.query("artist").unwrap_or_default();
-                    let similar = self.similar.get(&artist).cloned().unwrap_or_default();
-                    Response::json(
-                        json!({ "similarartists": { "artist": names(&similar) } }).to_string(),
-                    )
-                }
-                "artist.getTopTracks" => {
-                    let artist = request.query("artist").unwrap_or_default();
-                    let tracks = self.top_tracks.get(&artist).cloned().unwrap_or_default();
-                    Response::json(tracks_body("toptracks", &tracks))
-                }
-                "tag.getTopTracks" => {
-                    let tag = request.query("tag").unwrap_or_default();
-                    let tracks = self.tag_tracks.get(&tag).cloned().unwrap_or_default();
-                    Response::json(tracks_body("tracks", &tracks))
-                }
-                "user.getrecenttracks" => Response::json(recent_body(&self.scrobbles)),
-                _ => Response::status(404, r#"{"error":6,"message":"no such method"}"#),
-            }
-        })
+    fn http(&self) -> Http {
+        let cfg = Config {
+            chosic_api: self.chosic.base.clone(),
+            lb_api: self.lb.base.clone(),
+            other_interval: Duration::ZERO,
+            ..Config::default()
+        };
+        Http::new(cfg).expect("build an HTTP client")
     }
-}
-
-/// The `artist` array a name list serializes to.
-fn names(names: &[String]) -> Vec<Value> {
-    names.iter().map(|name| json!({ "name": name })).collect()
-}
-
-/// A list of tracks under a named block.
-fn tracks_body(block: &str, tracks: &[(String, String)]) -> String {
-    json!({
-        block: {
-            "track": tracks
-                .iter()
-                .map(|(artist, title)| json!({ "name": title, "artist": { "name": artist } }))
-                .collect::<Vec<_>>()
-        }
-    })
-    .to_string()
-}
-
-/// The scrobble page `user.getrecenttracks` answers with.
-fn recent_body(tracks: &[(String, String)]) -> String {
-    json!({
-        "recenttracks": {
-            "track": tracks
-                .iter()
-                .map(|(artist, title)| json!({
-                    "artist": { "#text": artist },
-                    "name": title,
-                    "date": { "uts": "1760013000" }
-                }))
-                .collect::<Vec<_>>()
-        }
-    })
-    .to_string()
-}
-
-/// An HTTP client pointed at the mock, with the throttle turned off.
-fn http(mock: &Mock) -> Http {
-    let cfg = Config {
-        lastfm_api: format!("{}{LASTFM_ROUTE}", mock.base),
-        other_interval: Duration::ZERO,
-        ..Config::default()
-    };
-    Http::new(cfg).expect("build an HTTP client")
-}
-
-/// The methods a run asked the mock for, in order.
-fn methods(mock: &Mock) -> Vec<String> {
-    mock.requests()
-        .into_iter()
-        .filter_map(|request| request.query("method"))
-        .collect()
-}
-
-/// How many times a run asked the mock for one method.
-fn calls(mock: &Mock, method: &str) -> usize {
-    methods(mock)
-        .into_iter()
-        .filter(|name| name == method)
-        .count()
 }
 
 /// The titles a discovery result holds, in order.
@@ -173,253 +53,349 @@ fn titles(discovered: &Discovered) -> Vec<String> {
     }
 }
 
-/// Run the source over the catalog and return what it produced.
-async fn run(catalog: Catalog, seed: &Seed, count: Option<usize>) -> (Mock, Discovered) {
-    run_remembering(catalog, seed, count, &HashSet::new()).await
-}
-
-/// Run the source with a set of recently delivered tracks to exclude.
-async fn run_remembering(
-    catalog: Catalog,
+/// Run the source and return what it produced, kept next to the fake Chosic so
+/// a test can assert on what was asked.
+async fn run(
+    catalog: &Catalog,
     seed: &Seed,
     count: Option<usize>,
     remembered: &HashSet<String>,
 ) -> (Mock, Discovered) {
-    let mock = catalog.mock();
-    let discovered = discover::discover(&http(&mock), API_KEY, USER, seed, count, remembered)
+    let fakes = Fakes::start(catalog);
+    let discovered = discover::discover(&fakes.http(), USER, seed, count, remembered)
         .await
         .expect("run the discovery source");
-    (mock, discovered)
+    (fakes.chosic, discovered)
 }
 
-#[tokio::test]
-async fn a_remembered_track_is_not_delivered_again() {
-    // Two similar artists each with one track: with the first remembered, the
-    // second must still be delivered rather than the result coming up short.
-    let catalog = Catalog::with_similar(
-        &[],
-        &[("Seed", &["Sim A", "Sim B"])],
-        &[
-            ("Sim A", &[("Sim A", "A One")]),
-            ("Sim B", &[("Sim B", "B One")]),
-        ],
-    );
-    let remembered: HashSet<String> = [discover::exclusion_key("Sim A", "A One")]
-        .into_iter()
-        .collect();
-    let (_, discovered) =
-        run_remembering(catalog, &Seed::Artist("Seed".into()), Some(10), &remembered).await;
-    let titles = titles(&discovered);
-    assert!(!titles.contains(&"A One".to_string()), "{titles:?}");
-    assert!(titles.contains(&"B One".to_string()), "{titles:?}");
-}
-
-// ------------------------------------------------- seeding and fan-out
-
-#[tokio::test]
-async fn the_accounts_top_artists_are_expanded_through_similar_artists() {
-    // The seed artist's own tracks and its similar artists' tracks both count.
-    let catalog = Catalog::with_similar(
-        &["Seed One"],
-        &[("Seed One", &["Sim One A"])],
-        &[
-            ("Seed One", &[("Seed One", "Own Track")]),
-            ("Sim One A", &[("Sim One A", "Sim Track")]),
-        ],
-    );
-
-    let (mock, discovered) = run(catalog, &Seed::Account, Some(10)).await;
-    let mut titles = titles(&discovered);
-    titles.sort();
-    assert_eq!(titles, vec!["Own Track", "Sim Track"]);
-    assert!(calls(&mock, "user.getTopArtists") == 1);
-    assert!(calls(&mock, "artist.getSimilar") == 1);
-}
-
-#[tokio::test]
-async fn a_seed_artist_fans_out_through_similar_artists() {
-    // One seed, several similar artists: the result must draw on more than one
-    // of them rather than dumping the first one's catalogue.
-    let catalog = Catalog::with_similar(
-        &[],
-        &[("Reneé Rapp", &["Sim A", "Sim B"])],
-        &[
-            ("Sim A", &[("Sim A", "A One"), ("Sim A", "A Two")]),
-            ("Sim B", &[("Sim B", "B One")]),
-        ],
-    );
-
-    let (mock, discovered) = run(catalog, &Seed::Artist("Reneé Rapp".to_string()), Some(10)).await;
-    let mut titles = titles(&discovered);
-    titles.sort();
-    assert_eq!(titles, vec!["A One", "A Two", "B One"]);
-
-    // A seed replaces the account's own top artists; they are never read.
-    assert_eq!(calls(&mock, "user.getTopArtists"), 0);
-    assert_eq!(calls(&mock, "artist.getSimilar"), 1);
-}
-
-#[tokio::test]
-async fn the_result_is_spread_across_seed_artists() {
-    // The first seed's bucket could fill the whole result on its own. The draw
-    // must still return entries from the second seed.
-    let catalog = Catalog::with_similar(
+/// A catalogue seeding two artists, each with the given tracks.
+fn two_seed_catalog(tracks: &[Track]) -> Catalog {
+    Catalog::with(
         &["Seed One", "Seed Two"],
-        &[("Seed One", &[]), ("Seed Two", &[])],
-        &[
-            (
-                "Seed One",
-                &[
-                    ("Seed One", "One 1"),
-                    ("Seed One", "One 2"),
-                    ("Seed One", "One 3"),
-                ],
-            ),
-            ("Seed Two", &[("Seed Two", "Two 1")]),
-        ],
+        &[("one", "Seed One"), ("two", "Seed Two")],
+        tracks,
+    )
+}
+
+// ------------------------------------------------------- seeding
+
+#[tokio::test]
+async fn the_accounts_top_artists_become_the_seeds() {
+    let catalog = two_seed_catalog(&[
+        Track::new("Seed One", "One 1"),
+        Track::new("Seed Two", "Two 1"),
+    ]);
+
+    let (chosic, discovered) = run(&catalog, &Seed::Account, Some(10), &HashSet::new()).await;
+    let mut titles = titles(&discovered);
+    titles.sort();
+    assert_eq!(titles, vec!["One 1", "Two 1"]);
+
+    // One generation for the whole run, carrying both seeds by id.
+    assert_eq!(calls(&chosic, discovery::RECOMMENDATIONS), 1);
+    assert_eq!(seed_requests(&chosic), vec!["one,two".to_string()]);
+}
+
+#[tokio::test]
+async fn a_seed_artist_replaces_the_account_and_skips_its_listening() {
+    let catalog = Catalog::with(
+        &["Someone Else"],
+        &[("r", "Reneé Rapp")],
+        &[Track::new("Reneé Rapp", "Snow Angel")],
     );
 
-    let (_, discovered) = run(catalog, &Seed::Account, Some(3)).await;
-    let titles = titles(&discovered);
-    assert_eq!(titles.len(), 3);
-    assert!(titles.contains(&"One 1".to_string()), "{titles:?}");
-    assert!(titles.contains(&"Two 1".to_string()), "{titles:?}");
+    let (chosic, discovered) = run(
+        &catalog,
+        &Seed::Artist("Renee Rapp".to_string()),
+        Some(10),
+        &HashSet::new(),
+    )
+    .await;
+    assert_eq!(titles(&discovered), vec!["Snow Angel"]);
+    assert_eq!(seed_requests(&chosic), vec!["r".to_string()]);
+}
+
+#[tokio::test]
+async fn a_genre_seed_is_sent_as_a_genre_and_needs_no_artist() {
+    // A genre runs as a genre: no artist search happens at all.
+    let catalog = Catalog {
+        spent: false,
+        ..Catalog::default()
+    };
+    let fakes = Fakes::start(&catalog);
+    // The fake answers `empty result` for a genre with no candidates, which is
+    // the refusal this test wants to observe the shape of.
+    let error = discover::discover(
+        &fakes.http(),
+        USER,
+        &Seed::Genre("shoegaze".to_string()),
+        Some(10),
+        &HashSet::new(),
+    )
+    .await
+    .expect_err("a genre with no candidates reports why");
+    assert!(error.to_string().contains("nothing was written"), "{error}");
+    assert_eq!(calls(&fakes.chosic, discovery::SEARCH), 0);
+
+    let sent = &fakes.chosic.route(discovery::RECOMMENDATIONS)[0];
+    assert_eq!(sent.query("based_on").as_deref(), Some("genre"));
+    assert_eq!(sent.query("genre").as_deref(), Some("shoegaze"));
+    assert_eq!(sent.query("seed_artists"), None);
+}
+
+// -------------------------------------------------- exact-name matching
+
+#[tokio::test]
+async fn a_seed_chosic_cannot_match_is_dropped_not_substituted() {
+    // Search is fuzzy: it answers Silver Mt. Zion and Godspeed! for a name it
+    // does not hold. Seeding from a band the listener never named would be
+    // worse than seeding from four of five, so the miss is dropped.
+    let catalog = Catalog::with(
+        &["Godspeed You! Black Emperor", "Seed One"],
+        &[("one", "Seed One"), ("s", "Silver Mt. Zion")],
+        &[Track::new("Seed One", "One 1")],
+    );
+
+    let (chosic, discovered) = run(&catalog, &Seed::Account, Some(10), &HashSet::new()).await;
+    assert_eq!(titles(&discovered), vec!["One 1"]);
+    assert_eq!(
+        seed_requests(&chosic),
+        vec!["one".to_string()],
+        "only the matched seed is sent"
+    );
+}
+
+#[tokio::test]
+async fn a_run_whose_seeds_all_miss_names_the_seeds_it_tried() {
+    let catalog = Catalog::with(
+        &["Godspeed You! Black Emperor"],
+        &[("s", "Silver Mt. Zion")],
+        &[Track::new("Silver Mt. Zion", "Built Then Burnt")],
+    );
+
+    let fakes = Fakes::start(&catalog);
+    let error = discover::discover(
+        &fakes.http(),
+        USER,
+        &Seed::Account,
+        Some(10),
+        &HashSet::new(),
+    )
+    .await
+    .expect_err("nothing to seed from");
+    let message = error.to_string();
+    assert!(message.contains("Godspeed You! Black Emperor"), "{message}");
+    assert!(message.contains("dropped"), "{message}");
+    // Nothing metered was spent on a run that had no seed.
+    assert_eq!(calls(&fakes.chosic, discovery::RECOMMENDATIONS), 0);
+}
+
+#[tokio::test]
+async fn a_seed_artist_that_misses_reports_it_rather_than_asking() {
+    let catalog = Catalog::with(&[], &[("x", "Someone")], &[Track::new("Someone", "Track")]);
+    let fakes = Fakes::start(&catalog);
+    let error = discover::discover(
+        &fakes.http(),
+        USER,
+        &Seed::Artist("Nobody At All".to_string()),
+        Some(5),
+        &HashSet::new(),
+    )
+    .await
+    .expect_err("nothing to seed from");
+    assert!(error.to_string().contains("Nobody At All"), "{error}");
+    assert_eq!(calls(&fakes.chosic, discovery::RECOMMENDATIONS), 0);
+}
+
+// -------------------------------------------------- reading the seeds
+
+/// A ListenBrainz whose artist statistics answer with `status` and `body`.
+fn statistics(status: u16, body: &'static str) -> Mock {
+    Mock::start(move |request| {
+        if request.route().starts_with("/1/stats/user/") {
+            return Response::status(status, body);
+        }
+        Response::status(404, r#"{"error":"no such route"}"#)
+    })
+}
+
+/// A config pointing ListenBrainz at the mock, for the client-level tests.
+fn listenbrainz_config(base: &str) -> Config {
+    Config {
+        lb_api: base.to_string(),
+        other_interval: Duration::ZERO,
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn a_users_most_played_artists_are_read_in_rank_order() {
+    let mock = statistics(
+        200,
+        r#"{"payload":{"artists":[
+            {"artist_mbid":"1","artist_name":"Dua Lipa","listen_count":46},
+            {"artist_mbid":null,"artist_name":"Zedd","listen_count":34},
+            {"artist_mbid":"2","artist_name":"Dua Lipa","listen_count":12},
+            {"artist_mbid":"3","artist_name":null,"listen_count":5}
+        ]}}"#,
+    );
+    let http = Http::new(listenbrainz_config(&mock.base)).expect("http");
+
+    let names = octx_jam::lb::top_artists(&http, USER, 5, discover::SEED_RANGE)
+        .await
+        .expect("read the statistics")
+        .expect("a user with listens");
+
+    // Rank order is kept, and a name repeated under two credits is one seed.
+    assert_eq!(names, vec!["Dua Lipa".to_string(), "Zedd".to_string()]);
+    let request = &mock.route("/1/stats/user/automason/artists")[0];
+    assert_eq!(request.query("count").as_deref(), Some("5"));
+    assert_eq!(
+        request.query("range").as_deref(),
+        Some(discover::SEED_RANGE),
+        "the window is the one the source asked for"
+    );
+}
+
+#[tokio::test]
+async fn a_user_with_no_listens_answers_nothing_rather_than_failing() {
+    // ListenBrainz answers 204 for a user it knows with nothing to report,
+    // which is a different thing from an unknown user.
+    let mock = statistics(204, "");
+    let http = Http::new(listenbrainz_config(&mock.base)).expect("http");
+    let names = octx_jam::lb::top_artists(&http, USER, 5, discover::SEED_RANGE)
+        .await
+        .expect("204 is not an error");
+    assert_eq!(names, None);
+}
+
+#[tokio::test]
+async fn an_unknown_user_is_reported_as_such() {
+    let mock = statistics(404, r#"{"code":404,"error":"Cannot find user: nobody"}"#);
+    let http = Http::new(listenbrainz_config(&mock.base)).expect("http");
+    let error = octx_jam::lb::top_artists(&http, "nobody", 5, discover::SEED_RANGE)
+        .await
+        .expect_err("an unknown user is an error");
+    assert!(error.to_string().contains("nobody"), "{error}");
 }
 
 // ------------------------------------------------------- exclusion
 
 #[tokio::test]
-async fn an_already_scrobbled_candidate_is_excluded() {
-    let mut catalog = Catalog::with_similar(
-        &["Seed One"],
-        &[("Seed One", &[])],
-        &[("Seed One", &[("Seed One", "Known"), ("Seed One", "Fresh")])],
-    );
-    catalog.scrobbles = vec![("Seed One".to_string(), "Known".to_string())];
+async fn an_already_played_candidate_is_excluded() {
+    let mut catalog = two_seed_catalog(&[
+        Track::new("Seed One", "Known"),
+        Track::new("Seed One", "Fresh"),
+    ]);
+    catalog.listens = vec![("Seed One".to_string(), "Known".to_string())];
 
-    let (_, discovered) = run(catalog, &Seed::Account, Some(10)).await;
+    let (_, discovered) = run(&catalog, &Seed::Account, Some(10), &HashSet::new()).await;
     assert_eq!(titles(&discovered), vec!["Fresh"]);
 }
 
 #[tokio::test]
 async fn the_exclusion_matches_case_insensitively() {
-    let mut catalog = Catalog::with_similar(
-        &["Seed One"],
-        &[("Seed One", &[])],
-        &[("Seed One", &[("Seed One", "Known Track")])],
-    );
-    catalog.scrobbles = vec![("seed one".to_string(), "known track".to_string())];
+    let mut catalog = two_seed_catalog(&[Track::new("Seed One", "Known Track")]);
+    catalog.listens = vec![("seed one".to_string(), "known track".to_string())];
 
-    let (_, discovered) = run(catalog, &Seed::Account, Some(10)).await;
+    let (_, discovered) = run(&catalog, &Seed::Account, Some(10), &HashSet::new()).await;
     assert_eq!(discovered, Discovered::Nothing);
 }
 
 #[tokio::test]
-async fn the_accounts_listening_is_read_once_per_run() {
-    let catalog = Catalog::with_similar(
-        &["Seed One", "Seed Two"],
-        &[("Seed One", &["Sim A"]), ("Seed Two", &["Sim B"])],
-        &[
-            ("Seed One", &[("Seed One", "One 1")]),
-            ("Sim A", &[("Sim A", "A 1")]),
-            ("Seed Two", &[("Seed Two", "Two 1")]),
-            ("Sim B", &[("Sim B", "B 1")]),
-        ],
-    );
+async fn a_remembered_track_is_not_delivered_again() {
+    let catalog = two_seed_catalog(&[
+        Track::new("Seed One", "A One"),
+        Track::new("Seed Two", "B One"),
+    ]);
+    let remembered: HashSet<String> = [discover::exclusion_key("Seed One", "A One")]
+        .into_iter()
+        .collect();
 
-    let (mock, _) = run(catalog, &Seed::Account, Some(10)).await;
+    let (_, discovered) = run(&catalog, &Seed::Account, Some(10), &remembered).await;
+    let titles = titles(&discovered);
+    assert!(!titles.contains(&"A One".to_string()), "{titles:?}");
+    assert!(titles.contains(&"B One".to_string()), "{titles:?}");
+}
+
+#[tokio::test]
+async fn the_listening_is_read_once_per_run() {
+    let catalog = two_seed_catalog(&[Track::new("Seed One", "One 1")]);
+    let fakes = Fakes::start(&catalog);
+    discover::discover(
+        &fakes.http(),
+        USER,
+        &Seed::Account,
+        Some(10),
+        &HashSet::new(),
+    )
+    .await
+    .expect("run");
     assert_eq!(
-        calls(&mock, "user.getrecenttracks"),
+        fakes.lb.route("/1/user/automason/listens").len(),
         1,
         "one exclusion read for the whole run"
     );
 }
 
-// --------------------------------------------------- nothing to give
+// ---------------------------------------------------- nothing to give
 
 #[tokio::test]
-async fn an_account_with_no_scrobbles_has_nothing_to_seed_from() {
+async fn an_account_with_no_listening_has_nothing_to_seed_from() {
     let catalog = Catalog::default();
-    let (_, discovered) = run(catalog, &Seed::Account, Some(10)).await;
+    let fakes = Fakes::start(&catalog);
+    let discovered = discover::discover(
+        &fakes.http(),
+        USER,
+        &Seed::Account,
+        Some(10),
+        &HashSet::new(),
+    )
+    .await
+    .expect("run");
     assert_eq!(discovered, Discovered::Nothing);
+    // Nothing was metered: no seed was resolved, so nothing was asked.
+    assert_eq!(calls(&fakes.chosic, discovery::RECOMMENDATIONS), 0);
 
+    // The message names the service the seeds came from, the user it looked
+    // at, and all three ways out.
     let message = discover::no_listening(USER);
-    assert!(message.contains("Last.fm"), "{message}");
-}
-
-// ------------------------------------------------------ a prompt is a tag
-
-#[tokio::test]
-async fn a_prompt_reads_the_tags_own_tracks() {
-    let mut catalog = Catalog::default();
-    catalog.tag_tracks.insert(
-        "chillwave".to_string(),
-        vec![
-            ("Washed Out".to_string(), "Feel It All Around".to_string()),
-            ("Tycho".to_string(), "Awake".to_string()),
-        ],
-    );
-
-    let (mock, discovered) = run(catalog, &Seed::Tag("chillwave".to_string()), Some(10)).await;
-    let mut titles = titles(&discovered);
-    titles.sort();
-    assert_eq!(titles, vec!["Awake", "Feel It All Around"]);
-
-    // The tag is read directly, and the account's own artists are not seeds.
-    assert_eq!(calls(&mock, "tag.getTopTracks"), 1);
-    assert_eq!(calls(&mock, "user.getTopArtists"), 0);
-}
-
-#[tokio::test]
-async fn a_prompt_produces_a_result_for_an_account_with_no_top_artists() {
-    // A young account has no top artists and no scrobbles; the tag still has
-    // tracks, so the prompt must not depend on the account having any.
-    let mut catalog = Catalog::default();
-    catalog.tag_tracks.insert(
-        "chillwave".to_string(),
-        vec![("Washed Out".to_string(), "Feel It All Around".to_string())],
-    );
-
-    let (_, discovered) = run(catalog, &Seed::Tag("chillwave".to_string()), None).await;
-    assert_eq!(titles(&discovered), vec!["Feel It All Around"]);
-}
-
-// ------------------------------------------------------------- caps
-
-#[tokio::test]
-async fn the_seed_and_fan_out_caps_bound_the_calls() {
-    // Far more seeds and fan-out than the caps allow, so a run that ignored
-    // them would make a request per artist named.
-    let many: Vec<String> = (0..40).map(|index| format!("Seed {index}")).collect();
-    let mut catalog = Catalog {
-        top_artists: many.clone(),
-        ..Catalog::default()
-    };
-    for seed in &many {
-        catalog.similar.insert(
-            seed.clone(),
-            (0..40).map(|index| format!("{seed} Sim {index}")).collect(),
-        );
-        for index in 0..40 {
-            let artist = format!("{seed} Sim {index}");
-            catalog.top_tracks.insert(
-                artist.clone(),
-                (0..5)
-                    .map(|t| (artist.clone(), format!("{artist} T{t}")))
-                    .collect(),
-            );
-        }
+    assert!(message.contains("ListenBrainz"), "{message}");
+    assert!(message.contains(USER), "{message}");
+    for remedy in ["jam scrobble", "--seed-artist", "--prompt"] {
+        assert!(message.contains(remedy), "{message} is missing {remedy}");
     }
+}
 
-    let (mock, _) = run(catalog, &Seed::Account, Some(25)).await;
+// -------------------------------------------------------------- caps
 
-    assert!(
-        calls(&mock, "artist.getSimilar") <= MAX_SEEDS,
-        "one similar read per expanded seed"
+#[tokio::test]
+async fn the_seed_cap_bounds_the_artists_that_reach_the_generator() {
+    // More top artists than the cap allows: a run that ignored it would send
+    // every one of them.
+    let names: Vec<String> = (0..40).map(|index| format!("Seed {index}")).collect();
+    let named: Vec<&str> = names.iter().map(String::as_str).collect();
+    let artists: Vec<(String, String)> = (0..40)
+        .map(|index| (format!("id{index}"), format!("Seed {index}")))
+        .collect();
+    let artist_refs: Vec<(&str, &str)> = artists
+        .iter()
+        .map(|(id, name)| (id.as_str(), name.as_str()))
+        .collect();
+    let catalog = Catalog::with(&named, &artist_refs, &[Track::new("Seed 0", "Zero")]);
+
+    let (chosic, _) = run(&catalog, &Seed::Account, Some(25), &HashSet::new()).await;
+    let sent = &seed_requests(&chosic)[0];
+    assert_eq!(
+        sent.split(',').count(),
+        MAX_SEEDS,
+        "one generation may carry at most {MAX_SEEDS} seeds: {sent}"
     );
-    let top_track_calls = calls(&mock, "artist.getTopTracks");
-    assert!(
-        top_track_calls <= MAX_SEEDS * (discover::MAX_SIMILAR + 1),
-        "per-seed fan-out bounded, got {top_track_calls}"
-    );
+}
+
+#[tokio::test]
+async fn the_count_is_clamped_to_one_generation() {
+    let catalog = two_seed_catalog(&[Track::new("Seed One", "One 1")]);
+    let (chosic, _) = run(&catalog, &Seed::Account, Some(250), &HashSet::new()).await;
+    assert_eq!(limits(&chosic), vec![MAX_COUNT.to_string()]);
 }
