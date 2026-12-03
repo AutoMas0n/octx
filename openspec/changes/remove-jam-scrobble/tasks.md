@@ -36,12 +36,12 @@
 
 ## 7. Deployment
 
-- [ ] 7.1 Remove the two 23:30 `jam scrobble` lines from the Orange Pi's crontab, and keep a backup of the previous crontab
-- [ ] 7.2 Confirm the remaining `jam discover` and Qobuz token-harvest lines are intact
+- [x] 7.1 Remove the two 23:30 `jam scrobble` lines from the Orange Pi's crontab, and keep a backup of the previous crontab
+- [x] 7.2 Confirm the remaining `jam discover` and Qobuz token-harvest lines are intact
 
 ## 8. Verification
 
 - [x] 8.1 `cargo fmt -p octx-jam` and `cargo clippy -p octx-jam --all-targets -- -D warnings` clean
 - [x] 8.2 `cargo test -p octx-jam` green
-- [ ] 8.3 `openspec validate remove-jam-scrobble --strict` valid
-- [ ] 8.4 Release, then `octx update` on the Orange Pi, and run one `jam discover --dry-run` per account to prove the arm still works
+- [x] 8.3 `openspec validate remove-jam-scrobble --strict` valid
+- [x] 8.4 Release, then `octx update` on the Orange Pi, and run one `jam discover --dry-run` per account to prove the arm still works
