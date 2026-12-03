@@ -330,10 +330,7 @@ pub fn document(accounts: &str, default: Option<&str>) -> String {
     let default = default
         .map(|name| format!("\"default\": \"{name}\", "))
         .unwrap_or_default();
-    format!(
-        "{{\"version\": 1, {default}\"lastfm\": {{\"api_key\": \"shared-app-key\"}}, \
-         \"accounts\": {{{accounts}}}}}"
-    )
+    format!("{{\"version\": 1, {default}\"accounts\": {{{accounts}}}}}")
 }
 
 /// Run the arm with a mock service and a scratch store.

@@ -290,9 +290,9 @@ fn a_malformed_document_is_reported_without_being_echoed() {
 fn a_missing_field_names_its_path_before_any_request() {
     let lb = listenbrainz(recs_body(&["rec-a"]));
     let qobuz = no_requests();
-    // The account carries neither a user name nor a token.
+    // The account carries a Qobuz token but neither ListenBrainz field.
     let store = Store::with_document(Some(&document(
-        r#""jesse": {"lastfm": {"user": "jesse1819"}}"#,
+        r#""jesse": {"qobuz": {"user_auth_token": "qz-token"}}"#,
         None,
     )));
 
@@ -397,20 +397,16 @@ fn help_lists_every_subcommand_and_both_sink_families() {
     let store = Store::with_document(None);
     let output = jam(&store, &[], &["--help"]);
     output.ok();
-    for expected in ["recs", "discover", "radio", "scrobble", "status"] {
+    for expected in ["recs", "discover", "radio", "status"] {
         assert!(output.stdout.contains(expected), "{}", output.stdout);
     }
     let qobuz = jam(&store, &[], &["recs", "--help"]);
     qobuz.ok();
     assert!(qobuz.stdout.contains("json"), "{}", qobuz.stdout);
     assert!(qobuz.stdout.contains("qobuz"), "{}", qobuz.stdout);
-    let listening = jam(&store, &[], &["scrobble", "--help"]);
-    listening.ok();
-    assert!(
-        listening.stdout.contains("listenbrainz"),
-        "{}",
-        listening.stdout
-    );
+    // The removed subcommand is gone from the surface entirely.
+    let gone = jam(&store, &[], &["scrobble", "--help"]);
+    gone.failed();
 
     // The discovery subcommand documents its own seeds and retention switch,
     // so its help stands alone.
@@ -462,7 +458,7 @@ fn an_unknown_sink_fails_before_any_request() {
 }
 
 #[test]
-fn a_sink_from_the_other_direction_is_rejected() {
+fn an_output_the_subcommand_cannot_serve_is_rejected() {
     let lb = listenbrainz(recs_body(&["rec-a"]));
     let qobuz = no_requests();
     let store = Store::with_document(Some(&one_account()));
@@ -473,14 +469,6 @@ fn a_sink_from_the_other_direction_is_rejected() {
         &["recs", "--output", "listenbrainz"],
     );
     output.failed();
-    assert_eq!(lb.count(), 0);
-
-    let scrobble = jam(
-        &store,
-        &endpoints(&lb, &qobuz),
-        &["scrobble", "--input", "-", "--output", "qobuz"],
-    );
-    scrobble.failed();
     assert_eq!(lb.count(), 0);
 }
 

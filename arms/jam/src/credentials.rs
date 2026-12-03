@@ -23,9 +23,6 @@ pub struct Document {
     /// The account a run speaks as when `--account` is omitted.
     #[serde(default)]
     pub default: Option<String>,
-    /// Fields shared by every account: one API key reads any public scrobbles.
-    #[serde(default)]
-    pub lastfm: Option<LastfmApp>,
     /// The accounts, by name.
     pub accounts: BTreeMap<String, Account>,
 }
@@ -33,34 +30,15 @@ pub struct Document {
 /// The version of the document shape this build reads.
 pub const DOCUMENT_VERSION: u32 = 1;
 
-/// Application-level Last.fm fields.
-#[derive(Debug, Default, Deserialize)]
-pub struct LastfmApp {
-    /// The Last.fm API key. Belongs to the application, not to a person.
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
-
 /// One person's services. Only the fields that person's configurations need.
 #[derive(Debug, Default, Deserialize)]
 pub struct Account {
-    /// Last.fm fields.
-    #[serde(default)]
-    pub lastfm: Option<LastfmAccount>,
     /// ListenBrainz fields.
     #[serde(default)]
     pub listenbrainz: Option<ListenBrainzAccount>,
     /// Qobuz fields.
     #[serde(default)]
     pub qobuz: Option<QobuzAccount>,
-}
-
-/// A person's Last.fm fields.
-#[derive(Debug, Default, Deserialize)]
-pub struct LastfmAccount {
-    /// The Last.fm user name.
-    #[serde(default)]
-    pub user: Option<String>,
 }
 
 /// A person's ListenBrainz fields.
@@ -91,8 +69,6 @@ pub struct Selected {
     pub name: String,
     /// The account's fields.
     pub account: Account,
-    /// The shared Last.fm API key, when the document carries one.
-    pub lastfm_api_key: Option<String>,
 }
 
 /// A `Selected` prints nothing it holds.
@@ -105,7 +81,6 @@ impl std::fmt::Debug for Selected {
         f.debug_struct("Selected")
             .field("name", &self.name)
             .field("account", &"<redacted>")
-            .field("lastfm_api_key", &"<redacted>")
             .finish()
     }
 }
@@ -136,7 +111,7 @@ fn parse(raw: &str) -> Result<Document> {
         anyhow::anyhow!(
             "the credential stored for host `{HOST}` is not a jam account document ({})\n  \
              expected: {{\"version\":{DOCUMENT_VERSION},\"default\":\"<name>\",\
-             \"lastfm\":{{\"api_key\":\"<key>\"}},\"accounts\":{{\"<name>\":{{…}}}}}}\n  \
+             \"accounts\":{{\"<name>\":{{…}}}}}}\n  \
              replace it with `octx creds add {HOST}`",
             sanitize(&error.to_string())
         )
@@ -159,10 +134,7 @@ fn parse(raw: &str) -> Result<Document> {
 /// accounts — a run speaks for exactly one.
 fn select(document: Document, requested: Option<&str>) -> Result<Selected> {
     let Document {
-        accounts,
-        default,
-        lastfm,
-        ..
+        accounts, default, ..
     } = document;
 
     if accounts.is_empty() {
@@ -215,11 +187,7 @@ fn select(document: Document, requested: Option<&str>) -> Result<Selected> {
         .map(|(_, account)| account)
         .ok_or_else(|| anyhow::anyhow!("no account `{name}`"))?;
 
-    Ok(Selected {
-        name,
-        account,
-        lastfm_api_key: lastfm.and_then(|app| app.api_key),
-    })
+    Ok(Selected { name, account })
 }
 
 impl Selected {
@@ -239,15 +207,6 @@ impl Selected {
             .as_ref()
             .and_then(|lb| lb.token.as_deref())
             .filter(|token| !token.is_empty())
-    }
-
-    /// The account's Last.fm user name, when it records one.
-    pub fn lastfm_user(&self) -> Option<&str> {
-        self.account
-            .lastfm
-            .as_ref()
-            .and_then(|lastfm| lastfm.user.as_deref())
-            .filter(|user| !user.is_empty())
     }
 
     /// The account's Qobuz token, when it carries one.
@@ -334,15 +293,12 @@ mod tests {
     const TWO_ACCOUNTS: &str = r#"{
         "version": 1,
         "default": "jesse",
-        "lastfm": { "api_key": "shared-app-key" },
         "accounts": {
             "jesse": {
-                "lastfm": { "user": "jesse1819" },
                 "listenbrainz": { "user": "automason", "token": "lb-jesse-token" },
                 "qobuz": { "user_auth_token": "qz-jesse-token" }
             },
             "wife": {
-                "lastfm": { "user": "wife1819" },
                 "listenbrainz": { "user": "wife-lb", "token": "lb-wife-token" }
             }
         }
@@ -356,6 +312,32 @@ mod tests {
 
     fn tempdir() -> tempfile::TempDir {
         tempfile::tempdir().expect("temp dir")
+    }
+
+    /// A document written before the write side was removed still carries a
+    /// Last.fm block. Nothing reads it now, and refusing it would break every
+    /// deployed machine for no reason.
+    const STILL_CARRYING_LASTFM: &str = r#"{
+        "version": 1,
+        "default": "jesse",
+        "lastfm": { "api_key": "shared-app-key" },
+        "accounts": {
+            "jesse": {
+                "lastfm": { "user": "jesse1819" },
+                "listenbrainz": { "user": "automason", "token": "lb-token" },
+                "qobuz": { "user_auth_token": "qz-token" }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn a_leftover_lastfm_block_is_ignored() {
+        let dir = tempdir();
+        let store = store_with(dir.path(), STILL_CARRYING_LASTFM);
+        let selected = load_selected(&store, None).expect("select");
+        assert_eq!(selected.name, "jesse");
+        assert_eq!(selected.listenbrainz_token(), Some("lb-token"));
+        assert_eq!(selected.qobuz_token(), Some("qz-token"));
     }
 
     #[test]
@@ -374,7 +356,8 @@ mod tests {
                 .as_deref(),
             Some("wife-lb")
         );
-        assert_eq!(selected.lastfm_api_key.as_deref(), Some("shared-app-key"));
+        assert_eq!(selected.listenbrainz_token(), Some("lb-wife-token"));
+        assert_eq!(selected.qobuz_token(), None);
     }
 
     #[test]
@@ -390,7 +373,7 @@ mod tests {
         let dir = tempdir();
         let store = store_with(
             dir.path(),
-            r#"{"version":1,"accounts":{"solo":{"lastfm":{"user":"solo"}}}}"#,
+            r#"{"version":1,"accounts":{"solo":{"listenbrainz":{"user":"solo"}}}}"#,
         );
         let selected = load_selected(&store, None).expect("select");
         assert_eq!(selected.name, "solo");

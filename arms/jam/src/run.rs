@@ -7,17 +7,16 @@
 //! sink's job is to converge and converging on nothing empties the playlist.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 use octx_creds::{Store, machine_id};
 
-use crate::cli::{Cli, Command, ListenSink, ListenSource, Mode, PlaylistSink};
+use crate::cli::{Cli, Command, Mode, PlaylistSink};
 use crate::config::Config;
 use crate::credentials::{self, Selected};
-use crate::document::{ListenDocument, PlaylistDocument, Provenance};
+use crate::document::{PlaylistDocument, Provenance};
 use crate::http::Http;
-use crate::{discover, lastfm, lb, qobuz, scrobble, sink, state, sync};
+use crate::{discover, lb, qobuz, sink, state, sync};
 
 /// Run one invocation.
 pub async fn run(cli: Cli, cfg: Config) -> Result<()> {
@@ -62,16 +61,6 @@ pub async fn run(cli: Cli, cfg: Config) -> Result<()> {
             let document = context.radio_document(&prompt, mode).await?;
             context
                 .deliver_playlist(document, output, playlist.as_deref(), dry_run, true)
-                .await
-        }
-        Command::Scrobble {
-            source,
-            input,
-            limit,
-            output,
-        } => {
-            context
-                .scrobble(source, input.as_deref(), limit, output)
                 .await
         }
         Command::Discover {
@@ -194,22 +183,6 @@ impl Ctx<'_> {
             return Ok(user.to_string());
         }
         self.listenbrainz_user(selected).await
-    }
-
-    /// The user name a listen identity is derived from, when one is known
-    /// without another request.
-    ///
-    /// `--user` wins; otherwise the selected account's ListenBrainz user. A
-    /// token is never spent on `validate-token` just to name an identity.
-    fn identity_user(&self, slot: &Option<Selected>) -> String {
-        self.user
-            .map(str::to_string)
-            .or_else(|| {
-                slot.as_ref()
-                    .and_then(Selected::listenbrainz_user)
-                    .map(str::to_string)
-            })
-            .unwrap_or_default()
     }
 
     /// The ListenBrainz user name for a run: the recorded name, else derived
@@ -419,141 +392,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// The write side: listens from a source, into a listen document, out.
-    async fn scrobble(
-        &self,
-        source: ListenSource,
-        input: Option<&str>,
-        limit: Option<usize>,
-        output: ListenSink,
-    ) -> Result<()> {
-        // Argument rules first: nothing is read or fetched before they hold.
-        match (source, input) {
-            (ListenSource::Ndjson, None) => bail!(
-                "`jam scrobble --source ndjson` reads `--input <path>`, or `--input -` for \
-                 standard input"
-            ),
-            (source, Some(_)) if !source.is_local() => bail!(
-                "`--input` is only read by the `ndjson` source, and `--source {}` fetches its \
-                 listens instead",
-                source.as_str()
-            ),
-            _ => {}
-        }
-
-        let mut slot = None;
-
-        // The sink's credential, before anything is read or fetched.
-        let token = match output {
-            ListenSink::Listenbrainz => {
-                let selected = self.selected(&mut slot)?;
-                Some(
-                    selected
-                        .require(selected.listenbrainz_token(), "listenbrainz.token")?
-                        .to_string(),
-                )
-            }
-            ListenSink::Json => None,
-        };
-
-        let mut rejections = Vec::new();
-        let (listens, user, attribution) = match source {
-            ListenSource::Ndjson => {
-                let text =
-                    read_input(input.ok_or_else(|| anyhow::anyhow!("`--input` is required"))?)?;
-                let parsed = scrobble::parse_ndjson(&text, &self.identity_user(&slot));
-                rejections = parsed.rejections;
-                (parsed.listens, self.user.map(str::to_string), None)
-            }
-            ListenSource::Lastfm => {
-                let selected = self.selected(&mut slot)?;
-                let api_key = selected
-                    .lastfm_api_key
-                    .clone()
-                    .ok_or_else(|| credentials::missing("lastfm.api_key"))?;
-                let user = match self.user {
-                    Some(user) => user.to_string(),
-                    None => selected
-                        .require(selected.lastfm_user(), "lastfm.user")?
-                        .to_string(),
-                };
-                let identity_user = self.identity_user(&slot);
-                let limit = limit.unwrap_or(lastfm::DEFAULT_LIMIT);
-                let fetched =
-                    lastfm::recent_tracks(self.http, &api_key, &user, limit, &identity_user)
-                        .await?;
-                eprintln!("jam: {}", fetched.attribution.line());
-                (
-                    fetched.listens,
-                    Some(fetched.user),
-                    Some(fetched.attribution),
-                )
-            }
-            ListenSource::Listenbrainz => {
-                let user = match self.user {
-                    Some(user) => user.to_string(),
-                    None => {
-                        let selected = self.selected(&mut slot)?;
-                        self.listenbrainz_user(selected).await?
-                    }
-                };
-                let listens = lb::user_listens(self.http, &user, limit).await?;
-                (listens, Some(user), None)
-            }
-        };
-
-        if listens.is_empty() {
-            if !rejections.is_empty() {
-                bail!(
-                    "nothing was delivered: every line of the input was rejected\n{}",
-                    scrobble::Parsed {
-                        listens: Vec::new(),
-                        rejections,
-                    }
-                    .report()
-                );
-            }
-            // Nothing to submit is the normal state of a quiet run, unlike an
-            // absent recommendation model.
-            eprintln!(
-                "jam: nothing to submit — {} yielded no listens",
-                source.as_str()
-            );
-            return Ok(());
-        }
-
-        let mut document = ListenDocument::new(source.as_str(), user, listens);
-        if let Some(attribution) = attribution {
-            document = document.with_attribution(attribution);
-        }
-        let rejected = rejections.len();
-        if !rejections.is_empty() {
-            eprintln!(
-                "jam: {rejected} input line{} rejected\n{}",
-                if rejected == 1 { "" } else { "s" },
-                scrobble::Parsed {
-                    listens: Vec::new(),
-                    rejections,
-                }
-                .report()
-            );
-        }
-
-        match token {
-            Some(token) => sink::submit(self.http, &token, &document, rejected).await?,
-            None => sink::write_listens(&document)?,
-        }
-
-        // Valid lines were delivered; the exit status still reports the loss.
-        if rejected > 0 {
-            bail!(
-                "{rejected} input line{} rejected; the valid listens were still delivered",
-                if rejected == 1 { "" } else { "s" }
-            );
-        }
-        Ok(())
-    }
-
     /// Hand a playlist document to the sink the caller selected.
     ///
     /// `keep_all` is the discovery retention switch: when it is set, no older
@@ -613,22 +451,9 @@ fn no_model(user: &str) -> String {
     format!(
         "ListenBrainz holds no recommendations for `{user}`\n  the collaborative-filtering model \
          is trained from listens ListenBrainz has received, so it has nothing to recommend until \
-         something has scrobbled some\n  nothing was written — run `jam status` to check again, \
-         and `jam scrobble` to send listens you already have"
+         listens have been submitted for that user\n  nothing was written — run `jam status` to \
+         check again later"
     )
-}
-
-/// Read the NDJSON input, from a file or standard input.
-fn read_input(path: &str) -> Result<String> {
-    if path == "-" {
-        let mut buffer = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buffer)
-            .context("could not read standard input")?;
-        Ok(buffer)
-    } else {
-        std::fs::read_to_string(path).with_context(|| format!("could not read {path}"))
-    }
 }
 
 /// Format a UNIX timestamp for the status report.
@@ -648,7 +473,6 @@ mod tests {
         let message = no_model("automason");
         assert!(message.contains("automason"), "{message}");
         assert!(message.contains("jam status"), "{message}");
-        assert!(message.contains("jam scrobble"), "{message}");
         assert!(message.contains("nothing was written"), "{message}");
     }
 

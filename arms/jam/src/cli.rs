@@ -1,14 +1,13 @@
 //! Command-line surface.
 //!
-//! The sinks are separate enums per direction, so a sink that does not belong
-//! to a subcommand is not merely rejected — it cannot be written down. clap
-//! resolves that, and `--output` is required with no default, so a bare
-//! invocation never silently writes anywhere.
+//! Every subcommand has one sink enum, so an output the subcommand cannot
+//! serve is not merely rejected — it cannot be written down. clap resolves
+//! that, and `--output` is required with no default, so a bare invocation never
+//! silently writes anywhere.
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Turn ListenBrainz recommendations into a playlist document, and feed
-/// listens back into ListenBrainz.
+/// Turn ListenBrainz and Chosic recommendations into a playlist document.
 #[derive(Debug, Parser)]
 #[command(name = "jam", version, about, long_about = None)]
 pub struct Cli {
@@ -122,26 +121,6 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Read listens from a source and deliver them to a sink
-    #[command(override_usage = "jam scrobble --output <json|listenbrainz> [OPTIONS]")]
-    Scrobble {
-        /// Where the listens come from
-        #[arg(long, value_enum, default_value_t = ListenSource::Ndjson)]
-        source: ListenSource,
-
-        /// Input file for the ndjson source, or - for standard input
-        #[arg(long)]
-        input: Option<String>,
-
-        /// How many listens to fetch from a networked source
-        #[arg(long)]
-        limit: Option<usize>,
-
-        /// Where the listen document goes
-        #[arg(long, value_enum)]
-        output: ListenSink,
-    },
-
     /// Report whether a `recs` run could succeed
     Status,
 }
@@ -153,44 +132,6 @@ pub enum PlaylistSink {
     Json,
     /// Resolved and synced into a Qobuz playlist
     Qobuz,
-}
-
-/// Where a listen document goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ListenSink {
-    /// The normalized document on stdout
-    Json,
-    /// Submitted to ListenBrainz
-    Listenbrainz,
-}
-
-/// Where listens are read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ListenSource {
-    /// NDJSON from `--input`
-    Ndjson,
-    /// The user's Last.fm scrobbles
-    Lastfm,
-    /// The user's listens as ListenBrainz holds them
-    Listenbrainz,
-}
-
-impl ListenSource {
-    /// Whether this source reads `--input` rather than the network.
-    #[must_use]
-    pub fn is_local(self) -> bool {
-        matches!(self, ListenSource::Ndjson)
-    }
-
-    /// Name as it appears in messages and provenance.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ListenSource::Ndjson => "ndjson",
-            ListenSource::Lastfm => "lastfm",
-            ListenSource::Listenbrainz => "listenbrainz",
-        }
-    }
 }
 
 /// How adventurous LB Radio should be.

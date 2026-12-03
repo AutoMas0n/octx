@@ -1,5 +1,5 @@
-//! The ListenBrainz client: recommendations, radio, normalization, listens,
-//! and submission.
+//! The ListenBrainz client: recommendations, radio, normalization, and the
+//! listens the exclusion set reads.
 //!
 //! Every endpoint is isolated here, and every response shape has a fixture
 //! test, so an upstream change fails loudly instead of silently producing a
@@ -9,10 +9,10 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::HeaderValue;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::document::{Entry, Listen};
+use crate::document::Entry;
 use crate::http::Http;
 
 /// Recordings asked for when the caller names no count.
@@ -25,8 +25,6 @@ pub const PLAYER_CHUNK: usize = 50;
 pub const DEFAULT_LISTEN_LIMIT: usize = 200;
 /// The most listens the listen endpoint will return in one response.
 pub const MAX_LISTEN_LIMIT: usize = 1000;
-/// The most listens submitted in one `import` request.
-pub const SUBMIT_BATCH: usize = 1000;
 
 /// One recording the model recommends.
 #[derive(Debug, Clone, PartialEq)]
@@ -272,11 +270,22 @@ pub async fn top_artists(
     Ok(Some(names))
 }
 
+/// A track a user has already played.
+///
+/// Only what the exclusion set needs: the arm reads listens to avoid
+/// recommending something already heard, and never re-delivers them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Played {
+    /// Track artist.
+    pub artist: String,
+    /// Track title.
+    pub title: String,
+}
+
 /// Read a user's listens back from ListenBrainz.
 ///
-/// Publicly readable, so no token is sent, and each listen keeps the identity
-/// ListenBrainz returned rather than deriving a new one.
-pub async fn user_listens(http: &Http, user: &str, limit: Option<usize>) -> Result<Vec<Listen>> {
+/// Publicly readable, so no token is sent.
+pub async fn user_listens(http: &Http, user: &str, limit: Option<usize>) -> Result<Vec<Played>> {
     let count = limit.unwrap_or(DEFAULT_LISTEN_LIMIT).min(MAX_LISTEN_LIMIT);
     let url = http
         .cfg
@@ -301,92 +310,11 @@ pub async fn user_listens(http: &Http, user: &str, limit: Option<usize>) -> Resu
         .payload
         .listens
         .into_iter()
-        .map(|listen| Listen {
-            listened_at: listen.listened_at,
+        .map(|listen| Played {
             artist: listen.track_metadata.artist_name,
             title: listen.track_metadata.track_name,
-            album: listen.track_metadata.release_name,
-            duration_ms: None,
-            // Preserved: re-delivering a user's own listens must not invent
-            // parallel identities for plays ListenBrainz already holds.
-            recording_msid: listen
-                .recording_msid
-                .unwrap_or_else(|| crate::scrobble::identity("", listen.listened_at, "", "")),
         })
         .collect())
-}
-
-/// Submit listens.
-///
-/// `import` is the only listen type that accepts more than one listen, so a
-/// single listen goes as `single` and everything else is batched.
-pub async fn submit(http: &Http, token: &str, listens: &[Listen]) -> Result<()> {
-    if listens.is_empty() {
-        return Ok(());
-    }
-    let header = token_header(token)?;
-
-    for batch in listens.chunks(SUBMIT_BATCH) {
-        let listen_type = if batch.len() == 1 { "single" } else { "import" };
-        let payload: Vec<SubmitListen> = batch
-            .iter()
-            .map(|listen| SubmitListen {
-                listened_at: listen.listened_at,
-                track_metadata: SubmitTrackMetadata {
-                    artist_name: listen.artist.clone(),
-                    track_name: listen.title.clone(),
-                    release_name: listen.album.clone(),
-                    additional_info: AdditionalInfo {
-                        recording_msid: listen.recording_msid.clone(),
-                        duration_ms: listen.duration_ms,
-                    },
-                },
-            })
-            .collect();
-        let body = serde_json::to_string(&SubmitBody {
-            listen_type,
-            payload,
-        })
-        .context("could not serialize the listens")?;
-
-        let url = http.cfg.lb("/1/submit-listens");
-        let response = http
-            .send(|| {
-                http.client
-                    .post(&url)
-                    .header("Authorization", header.clone())
-                    .header("Content-Type", "application/json")
-                    .body(body.clone())
-            })
-            .await?;
-        let status = response.status();
-        let text = read_body(response, "the submit endpoint").await?;
-        if !status.is_success() {
-            bail!("{}", submit_failure(status.as_u16(), &text));
-        }
-    }
-    Ok(())
-}
-
-/// Describe a refused submission, distinguishing a token that cannot submit
-/// from one ListenBrainz does not know.
-fn submit_failure(status: u16, body: &str) -> String {
-    let lower = body.to_lowercase();
-    let permission = ["scope", "permission", "submit-listens", "not allowed"]
-        .iter()
-        .any(|needle| lower.contains(needle));
-    if permission {
-        return format!(
-            "the ListenBrainz token may not submit listens ({status}): {}\n  \
-             it needs the `listenbrainz:submit-listens` permission — create a token that \
-             grants it and store it as this account's `listenbrainz.token` (`octx creds add jam`)",
-            snippet(body)
-        );
-    }
-    format!(
-        "ListenBrainz refused the submission ({status}): {}",
-        snippet(body)
-    )
 }
 
 /// A `Token <token>` header, marked sensitive so it cannot be logged.
@@ -521,9 +449,6 @@ struct ListensBody {
 
 #[derive(Deserialize)]
 struct LbListen {
-    listened_at: i64,
-    #[serde(default)]
-    recording_msid: Option<String>,
     track_metadata: LbTrackMetadata,
 }
 
@@ -533,8 +458,6 @@ struct LbTrackMetadata {
     artist_name: String,
     #[serde(default)]
     track_name: String,
-    #[serde(default)]
-    release_name: Option<String>,
 }
 
 /// The player endpoint wraps its JSPF twice: `{"playlist": {"playlist": …}}`.
@@ -658,34 +581,6 @@ fn duration_ms(value: &Value) -> Option<u64> {
         Value::String(text) => text.parse().ok(),
         _ => None,
     }
-}
-
-#[derive(Serialize)]
-struct SubmitBody<'a> {
-    listen_type: &'a str,
-    payload: Vec<SubmitListen>,
-}
-
-#[derive(Serialize)]
-struct SubmitListen {
-    listened_at: i64,
-    track_metadata: SubmitTrackMetadata,
-}
-
-#[derive(Serialize)]
-struct SubmitTrackMetadata {
-    artist_name: String,
-    track_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_name: Option<String>,
-    additional_info: AdditionalInfo,
-}
-
-#[derive(Serialize)]
-struct AdditionalInfo {
-    recording_msid: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -886,66 +781,13 @@ mod tests {
         let envelope: ListensEnvelope = serde_json::from_str(body).expect("parse");
         assert_eq!(envelope.payload.listens.len(), 1);
         assert_eq!(
-            envelope.payload.listens[0].recording_msid.as_deref(),
-            Some("upstream-identity")
+            envelope.payload.listens[0].track_metadata.artist_name,
+            "Drake, Rihanna"
         );
-    }
-
-    #[test]
-    fn submit_body_puts_identity_where_listenbrainz_reads_it() {
-        let listens = [Listen {
-            listened_at: 1_760_000_000,
-            artist: "Queen".to_string(),
-            title: "Misfire".to_string(),
-            album: Some("Sheer Heart Attack".to_string()),
-            duration_ms: Some(114_000),
-            recording_msid: "identity".to_string(),
-        }];
-        let payload: Vec<SubmitListen> = listens
-            .iter()
-            .map(|listen| SubmitListen {
-                listened_at: listen.listened_at,
-                track_metadata: SubmitTrackMetadata {
-                    artist_name: listen.artist.clone(),
-                    track_name: listen.title.clone(),
-                    release_name: listen.album.clone(),
-                    additional_info: AdditionalInfo {
-                        recording_msid: listen.recording_msid.clone(),
-                        duration_ms: listen.duration_ms,
-                    },
-                },
-            })
-            .collect();
-        let body: Value = serde_json::to_value(SubmitBody {
-            listen_type: "single",
-            payload,
-        })
-        .expect("serialize");
-
-        assert_eq!(body["payload"][0]["listened_at"], 1_760_000_000u64);
         assert_eq!(
-            body["payload"][0]["track_metadata"]["additional_info"]["recording_msid"],
-            "identity"
+            envelope.payload.listens[0].track_metadata.track_name,
+            "Take Care"
         );
-        // Only the two keys ListenBrainz accepts at the top level of a listen.
-        let keys: Vec<&str> = body["payload"][0]
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(keys.len(), 2, "{keys:?}");
-    }
-
-    #[test]
-    fn scope_failures_are_distinguished_from_unknown_credentials() {
-        let scope = submit_failure(401, r#"{"error":"Token has no permission"}"#);
-        assert!(scope.contains("may not submit"), "{scope}");
-        assert!(scope.contains("submit-listens"), "{scope}");
-
-        let unknown = submit_failure(401, r#"{"error":"No such token"}"#);
-        assert!(unknown.contains("refused the submission"), "{unknown}");
-        assert!(!unknown.contains("may not submit"), "{unknown}");
     }
 
     #[test]

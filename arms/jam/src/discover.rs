@@ -68,8 +68,9 @@ pub enum Discovered {
 pub fn no_listening(user: &str) -> String {
     format!(
         "ListenBrainz has no listening to seed from for `{user}`, so there is nothing to write\n  \
-         this source seeds from the artists the listener plays most; scrobble something with \
-         `jam scrobble`, or pass `--seed-artist` or `--prompt`"
+         this source seeds from the artists the listener plays most; once listens are being \
+         submitted for that user this works on its own, or pass `--seed-artist` or `--prompt` \
+         to seed from something else"
     )
 }
 
@@ -347,7 +348,6 @@ mod tests {
         let message = no_listening("automason");
         assert!(message.contains("ListenBrainz"), "{message}");
         assert!(message.contains("automason"), "{message}");
-        assert!(message.contains("jam scrobble"), "{message}");
         assert!(message.contains("--seed-artist"), "{message}");
         assert!(message.contains("--prompt"), "{message}");
     }

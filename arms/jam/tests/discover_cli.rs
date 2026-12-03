@@ -60,9 +60,9 @@ fn discover_json(catalog: &Catalog, extra: &[&str]) -> (Mock, Mock, support::Out
 }
 
 #[test]
-fn discover_runs_without_a_lastfm_credential() {
-    // The document holds a ListenBrainz user and no `lastfm` field at all; a
-    // run that still required one would fail before producing a document.
+fn discover_needs_only_a_listenbrainz_user() {
+    // Discovery seeds from ListenBrainz and generates with Chosic, so it reads
+    // no other service credential before producing a document.
     let (chosic, _, output) = discover_json(&catalog(), &[]);
     output.ok();
 

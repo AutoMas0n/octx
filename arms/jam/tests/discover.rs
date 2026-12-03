@@ -358,11 +358,11 @@ async fn an_account_with_no_listening_has_nothing_to_seed_from() {
     assert_eq!(calls(&fakes.chosic, discovery::RECOMMENDATIONS), 0);
 
     // The message names the service the seeds came from, the user it looked
-    // at, and all three ways out.
+    // at, and both ways to seed from something else instead.
     let message = discover::no_listening(USER);
     assert!(message.contains("ListenBrainz"), "{message}");
     assert!(message.contains(USER), "{message}");
-    for remedy in ["jam scrobble", "--seed-artist", "--prompt"] {
+    for remedy in ["--seed-artist", "--prompt"] {
         assert!(message.contains(remedy), "{message} is missing {remedy}");
     }
 }
