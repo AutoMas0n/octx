@@ -1,9 +1,9 @@
 //! One HTTP client, one throttle, one retry rule for every service.
 //!
 //! ListenBrainz asks for no more than a request per second and rate-limits with
-//! `429`; Qobuz and Last.fm rate-limit independently. Spacing every outbound
+//! `429`; Qobuz and Chosic rate-limit independently. Spacing every outbound
 //! request through one throttle is what keeps the arm inside that guidance in
-//! all four code paths that make requests.
+//! every request path.
 
 use std::time::Duration;
 
