@@ -91,7 +91,7 @@ impl Summary {
     #[must_use]
     pub fn line(&self) -> String {
         format!(
-            "jam: `{}` — resolved {}, unresolved {}, added {}, removed {}{}{}{}",
+            "`{}` — resolved {}, unresolved {}, added {}, removed {}{}{}{}",
             self.target,
             self.resolved,
             self.unresolved,
@@ -359,6 +359,8 @@ mod tests {
         assert!(line.contains("dry run"), "{line}");
         assert!(!line.contains("pruned"), "{line}");
         assert!(!line.contains("deduplicat"), "{line}");
+        // The caller prefixes `jam: `, so the summary must not carry its own.
+        assert!(!line.starts_with("jam:"), "{line}");
     }
 
     #[test]
